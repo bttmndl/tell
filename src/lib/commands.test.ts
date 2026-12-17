@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { interpret, launchFor, resolveContact, SAMPLE_CONTACTS } from "./commands.ts";
+import { evaluateMath, interpret, launchFor, resolveContact, SAMPLE_CONTACTS } from "./commands.ts";
 
 describe("interpret", () => {
   it("opens gmail from a polite phrase", () => {
@@ -67,6 +67,17 @@ describe("interpret", () => {
     if (play.kind === "play") assert.equal(play.service, "youtube");
   });
 
+  it("does the calculator and the weather inside the command", () => {
+    const math = interpret("what's 18% of 64");
+    assert.equal(math.kind, "calculate");
+    if (math.kind === "calculate") assert.equal(math.result, 11.52);
+    assert.equal(evaluateMath("12 times 4")?.result, 48);
+    const weather = interpret("weather in Tokyo");
+    assert.deepEqual(weather, { kind: "weather", place: "tokyo" });
+    assert.equal(interpret("open the calculator").kind, "calculate");
+    assert.equal(interpret("open maps").kind, "navigate");
+  });
+
   it("refuses system settings instead of pretending", () => {
     assert.equal(interpret("turn up the volume").kind, "unsupported");
     assert.equal(interpret("open settings").kind, "unsupported");
@@ -84,11 +95,9 @@ describe("contacts and launch", () => {
       SAMPLE_CONTACTS,
     );
     assert.ok(launch);
-    assert.match(launch.href, /^https:\/\/mail\.google\.com\/mail\/\?/);
-    const url = new URL(launch.href);
-    assert.equal(url.searchParams.get("to"), "sam@example.com");
-    assert.equal(url.searchParams.get("su"), "dinner");
-    assert.equal(url.searchParams.get("body"), "hello");
+    assert.equal(launch.href, "mailto:sam@example.com?subject=dinner&body=hello");
+    assert.equal(launch.mode, "system");
+    assert.equal(launch.href.includes("mail.google.com"), false);
   });
 
   it("dials a contact", () => {

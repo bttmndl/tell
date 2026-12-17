@@ -59,6 +59,9 @@ export type Intent =
   | { kind: "flashlight"; on: boolean }
   | { kind: "camera"; facing: "user" | "environment" }
   | { kind: "clock" }
+  | { kind: "weather"; place: string }
+  | { kind: "calculate"; expression: string; result: number | null }
+  | { kind: "calendar" }
   | { kind: "website"; host: string }
   | { kind: "send" }
   | { kind: "unsupported"; detail: string }
@@ -106,35 +109,21 @@ const NUMBERS: Record<string, number> = {
   sixty: 60,
 };
 
-const HOMES: Record<AppId, { href: string; mode: "tab" | "system" } | null> = {
-  gmail: { href: "https://mail.google.com/mail/u/0/#inbox", mode: "tab" },
-  youtube: { href: "https://www.youtube.com", mode: "tab" },
-  maps: { href: "https://maps.google.com", mode: "tab" },
-  whatsapp: { href: "https://web.whatsapp.com", mode: "tab" },
-  instagram: { href: "https://www.instagram.com", mode: "tab" },
-  x: { href: "https://x.com", mode: "tab" },
-  spotify: { href: "https://open.spotify.com", mode: "tab" },
-  calendar: { href: "https://calendar.google.com", mode: "tab" },
-  photos: { href: "https://photos.google.com", mode: "tab" },
-  messages: { href: "sms:", mode: "system" },
-  phone: null,
-  netflix: { href: "https://www.netflix.com", mode: "tab" },
-  amazon: { href: "https://www.amazon.com", mode: "tab" },
-  reddit: { href: "https://www.reddit.com", mode: "tab" },
-  slack: { href: "https://slack.com/signin", mode: "tab" },
-  drive: { href: "https://drive.google.com", mode: "tab" },
-  docs: { href: "https://docs.google.com", mode: "tab" },
-  sheets: { href: "https://docs.google.com/spreadsheets", mode: "tab" },
-  weather: { href: "https://www.google.com/search?q=weather", mode: "tab" },
-  clock: null,
-  camera: null,
-  chrome: { href: "https://www.google.com", mode: "tab" },
-  tiktok: { href: "https://www.tiktok.com", mode: "tab" },
-  telegram: { href: "https://web.telegram.org", mode: "tab" },
-  linkedin: { href: "https://www.linkedin.com", mode: "tab" },
-  notes: null,
-  settings: null,
-  calculator: null,
+const APP_SCHEME: Partial<Record<AppId, string>> = {
+  instagram: "instagram://app",
+  x: "twitter://",
+  spotify: "spotify://",
+  netflix: "nflx://www.netflix.com",
+  amazon: "com.amazon.mobile.shopping://",
+  reddit: "reddit://",
+  slack: "slack://",
+  drive: "googledrive://",
+  docs: "googledocs://",
+  sheets: "googlesheets://",
+  tiktok: "tiktok://",
+  telegram: "tg://",
+  linkedin: "linkedin://",
+  whatsapp: "whatsapp://",
 };
 
 export function appById(id: string): (typeof APPS)[number] | undefined {
@@ -150,7 +139,7 @@ export function normalize(raw: string): string {
       (_m, user: string, host: string, tld: string) =>
         `${user}@${host.replace(/\s+dot\s+/g, ".")}.${tld}`,
     )
-    .replace(/[^a-z0-9@.+'\s-]/g, " ")
+    .replace(/[^a-z0-9@.+%'*/()\s-]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .replace(
@@ -306,6 +295,82 @@ function followUp(text: string, draft: Draft): Intent | null {
   };
 }
 
+function evalExpr(input: string): number | null {
+  let index = 0;
+  const next = () => input[index];
+  const factor = (): number | null => {
+    if (next() === "+") {
+      index += 1;
+      return factor();
+    }
+    if (next() === "-") {
+      index += 1;
+      const value = factor();
+      return value === null ? null : -value;
+    }
+    if (next() === "(") {
+      index += 1;
+      const value = expr();
+      if (next() !== ")") return null;
+      index += 1;
+      return value;
+    }
+    const start = index;
+    while (/[\d.]/.test(next() ?? "")) index += 1;
+    if (start === index) return null;
+    const value = Number(input.slice(start, index));
+    return Number.isFinite(value) ? value : null;
+  };
+  const term = (): number | null => {
+    let left = factor();
+    if (left === null) return null;
+    while (next() === "*" || next() === "/") {
+      const op = next();
+      index += 1;
+      const right = factor();
+      if (right === null) return null;
+      if (op === "/" && right === 0) return null;
+      left = op === "*" ? left * right : left / right;
+    }
+    return left;
+  };
+  const expr = (): number | null => {
+    let left = term();
+    if (left === null) return null;
+    while (next() === "+" || next() === "-") {
+      const op = next();
+      index += 1;
+      const right = term();
+      if (right === null) return null;
+      left = op === "+" ? left + right : left - right;
+    }
+    return left;
+  };
+  const value = expr();
+  if (value === null || index !== input.length || !Number.isFinite(value)) return null;
+  return Math.round(value * 1e6) / 1e6;
+}
+
+export function evaluateMath(raw: string): { expression: string; result: number } | null {
+  let source = raw.trim().toLowerCase();
+  const wrapped = source.match(/^(?:calculate|compute|what(?:'s| is))\s+(.+)$/);
+  if (wrapped) source = wrapped[1];
+  else if (!/^[\d.(]/.test(source)) return null;
+  source = source
+    .replace(/(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d+(?:\.\d+)?)/g, "($1/100)*$2")
+    .replace(/[x×]/g, "*")
+    .replace(/÷/g, "/")
+    .replace(/\bplus\b/g, "+")
+    .replace(/\bminus\b/g, "-")
+    .replace(/\btimes\b/g, "*")
+    .replace(/\bdivided by\b/g, "/")
+    .replace(/\s+/g, "");
+  if (!/^[\d.+\-*/()]+$/.test(source) || !/\d/.test(source)) return null;
+  const result = evalExpr(source);
+  if (result === null) return null;
+  return { expression: source, result };
+}
+
 export function interpret(raw: string, draft: Draft = null): Intent {
   const text = normalize(raw);
   if (!text) return { kind: "none" };
@@ -318,7 +383,7 @@ export function interpret(raw: string, draft: Draft = null): Intent {
     return {
       kind: "unsupported",
       detail:
-        "That control stays in the phone’s system settings. I can open apps, mail, texts, calls, maps, and timers.",
+        "Volume, brightness, and radios stay in the phone’s own settings. Calls, texts, mail, maps, and the camera run from here.",
     };
   }
 
@@ -339,6 +404,14 @@ export function interpret(raw: string, draft: Draft = null): Intent {
   if (/^(?:what(?:'s| is) the time|what time is it|open (?:the )?clock)$/.test(text)) {
     return { kind: "clock" };
   }
+
+  const weather = text.match(
+    /^(?:what(?:'s| is) the weather|how(?:'s| is) the weather|weather|open (?:the )?weather)(?:\s+(?:like\s+)?(?:in|for|at)\s+(.+))?$/,
+  );
+  if (weather) return { kind: "weather", place: tidy(weather[1] ?? "") };
+
+  const math = evaluateMath(text);
+  if (math) return { kind: "calculate", expression: math.expression, result: math.result };
 
   const timer = parseTimer(text);
   if (timer) return timer;
@@ -388,32 +461,37 @@ export function interpret(raw: string, draft: Draft = null): Intent {
 
   const open = text.match(/^(?:open|launch|start|go to|pull up)\s+(.+)$/);
   if (open) {
-    const host = open[1].match(/\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b/);
-    const app = matchApp(open[1]);
+    const named = open[1].replace(/^(?:the|my|a|an)\s+/, "");
+    const host = named.match(/\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b/);
+    const app = matchApp(named);
     if (app === "settings") {
       return {
         kind: "unsupported",
-        detail:
-          "Settings stay in the phone system. Say an app, a person, or a timer instead.",
+        detail: "System settings stay on the phone. People, mail, maps, and the camera are here.",
       };
     }
-    if (app === "calculator") {
-      return {
-        kind: "unsupported",
-        detail: "I can’t open the system calculator from the browser. I can still do the rest.",
-      };
-    }
-    if (app === "camera") return { kind: "camera", facing: "environment" };
+    if (app === "calculator") return { kind: "calculate", expression: "", result: null };
+    if (app === "calendar") return { kind: "calendar" };
+    if (app === "camera" || app === "photos") return { kind: "camera", facing: "environment" };
     if (app === "clock") return { kind: "clock" };
     if (app === "notes") return { kind: "note", text: "" };
-    if (app === "weather") return { kind: "search", query: "weather" };
+    if (app === "weather") return { kind: "weather", place: "" };
+    if (app === "maps") return { kind: "navigate", query: "" };
+    if (app === "youtube") return { kind: "play", query: "", service: "youtube" };
+    if (app === "spotify") return { kind: "play", query: "", service: "spotify" };
+    if (app === "phone") return { kind: "call", to: "" };
+    if (app === "messages") return { kind: "sms", to: "", body: "" };
+    if (app === "chrome") return { kind: "search", query: "" };
     if (app) return { kind: "open", app };
     if (host && !host[1].endsWith(".txt")) {
       return { kind: "website", host: host[1] };
     }
   }
 
-  if (/\bweather\b/.test(text)) return { kind: "search", query: "weather" };
+  if (/\bweather\b/.test(text)) {
+    const place = text.match(/\b(?:in|for|at)\s+([a-z][\w\s.'-]{1,40})$/);
+    return { kind: "weather", place: tidy(place?.[1] ?? "") };
+  }
 
   return followUp(text, draft) ?? { kind: "none" };
 }
@@ -454,15 +532,8 @@ export function phoneNumber(to: string, contacts: Contact[]): string {
   return resolveContact(to, contacts)?.phone ?? "";
 }
 
-export type Launch = { href: string; mode: "tab" | "system"; label: string };
-
-function tab(href: string, label: string): Launch {
-  return { href, mode: "tab", label };
-}
-
-function system(href: string, label: string): Launch {
-  return { href, mode: "system", label };
-}
+export type Launch = { href: string; mode: "system"; label: string };
+export type Platform = "ios" | "android" | "other";
 
 function safeHost(host: string): string | null {
   const cleaned = host.trim().toLowerCase().replace(/\.$/, "");
@@ -471,97 +542,76 @@ function safeHost(host: string): string | null {
   return cleaned;
 }
 
-export function launchFor(intent: Intent, contacts: Contact[]): Launch | null {
+export function mapEmbed(query: string): string {
+  const q = query.trim() || "nearby";
+  return `https://maps.google.com/maps?q=${encodeURIComponent(q)}&z=14&output=embed`;
+}
+
+export function nativeHref(intent: Intent, contacts: Contact[], platform: Platform): string | null {
   switch (intent.kind) {
-    case "open": {
-      const home = HOMES[intent.app];
-      if (!home) return null;
-      return { ...home, label: `Open ${appById(intent.app)?.label ?? "app"}` };
-    }
-    case "website": {
-      const host = safeHost(intent.host);
-      if (!host) return null;
-      return tab(`https://${host}`, `Open ${host}`);
-    }
-    case "search": {
-      const query = intent.query.trim();
-      if (!query) return null;
-      return tab(
-        `https://www.google.com/search?q=${encodeURIComponent(query)}`,
-        "Search",
-      );
-    }
-    case "navigate": {
-      const query = intent.query.trim();
-      if (!query) return null;
-      return tab(
-        `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(query)}`,
-        "Open Maps",
-      );
-    }
-    case "play": {
-      const query = intent.query.trim();
-      if (!query) return null;
-      if (intent.service === "spotify") {
-        return tab(
-          `https://open.spotify.com/search/${encodeURIComponent(query)}`,
-          "Open Spotify",
-        );
-      }
-      return tab(
-        `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
-        "Open YouTube",
-      );
-    }
-    case "email": {
-      const to = emailAddress(intent.to, contacts);
-      const url = new URL("https://mail.google.com/mail/");
-      url.searchParams.set("view", "cm");
-      url.searchParams.set("fs", "1");
-      if (to) url.searchParams.set("to", to);
-      if (intent.subject) url.searchParams.set("su", intent.subject);
-      if (intent.body) url.searchParams.set("body", intent.body);
-      return tab(url.toString(), intent.send ? "Send with Gmail" : "Open draft in Gmail");
+    case "call": {
+      const phone = phoneNumber(intent.to, contacts);
+      return phone ? `tel:${phone}` : null;
     }
     case "sms": {
       const phone = phoneNumber(intent.to, contacts);
       if (!phone) return null;
-      const href = intent.body
-        ? `sms:${phone}?body=${encodeURIComponent(intent.body)}`
-        : `sms:${phone}`;
-      return system(href, "Open Messages");
+      return intent.body ? `sms:${phone}?body=${encodeURIComponent(intent.body)}` : `sms:${phone}`;
     }
     case "whatsapp": {
+      if (platform === "other") return null;
       const phone = phoneNumber(intent.to, contacts).replace(/\D/g, "");
       if (!phone) return null;
-      const href = intent.body
-        ? `https://wa.me/${phone}?text=${encodeURIComponent(intent.body)}`
-        : `https://wa.me/${phone}`;
-      return tab(href, "Open WhatsApp");
+      const text = intent.body ? `&text=${encodeURIComponent(intent.body)}` : "";
+      return `whatsapp://send?phone=${phone}${text}`;
     }
-    case "call": {
-      const phone = phoneNumber(intent.to, contacts);
-      if (!phone) return null;
-      return system(`tel:${phone}`, "Call");
+    case "email": {
+      if (!intent.send) return null;
+      const to = emailAddress(intent.to, contacts);
+      const params = new URLSearchParams();
+      if (intent.subject) params.set("subject", intent.subject);
+      if (intent.body) params.set("body", intent.body);
+      const query = params.toString();
+      return `mailto:${to}${query ? `?${query}` : ""}`;
+    }
+    case "open": {
+      if (platform === "other") return null;
+      return APP_SCHEME[intent.app] ?? null;
+    }
+    case "play": {
+      if (intent.service !== "spotify" || platform === "other" || !intent.query.trim()) return null;
+      return `spotify:search:${encodeURIComponent(intent.query.trim())}`;
     }
     default:
       return null;
   }
 }
 
+export function launchFor(intent: Intent, contacts: Contact[]): Launch | null {
+  const href = nativeHref(intent, contacts, "other");
+  if (!href) return null;
+  const label =
+    intent.kind === "call"
+      ? "Call"
+      : intent.kind === "sms"
+        ? "Message"
+        : intent.kind === "whatsapp"
+          ? "WhatsApp"
+          : "Mail";
+  return { href, mode: "system", label };
+}
+
 export function shouldAutoLaunch(intent: Intent): boolean {
   switch (intent.kind) {
-    case "open":
-    case "website":
-    case "search":
-    case "navigate":
-    case "play":
     case "sms":
     case "whatsapp":
     case "call":
-      return true;
+      return Boolean("to" in intent && intent.to);
     case "email":
       return intent.send && Boolean(intent.to || intent.subject || intent.body);
+    case "open":
+    case "play":
+      return true;
     default:
       return false;
   }
@@ -624,6 +674,16 @@ export function sanitizeIntent(input: unknown): Intent {
       return { kind: "camera", facing: record.facing === "user" ? "user" : "environment" };
     case "clock":
       return { kind: "clock" };
+    case "weather":
+      return { kind: "weather", place: clip(record.place, 80) };
+    case "calculate": {
+      const math = evaluateMath(clip(record.expression, 80));
+      return math
+        ? { kind: "calculate", expression: math.expression, result: math.result }
+        : { kind: "calculate", expression: "", result: null };
+    }
+    case "calendar":
+      return { kind: "calendar" };
     case "website": {
       const host = safeHost(clip(record.host, 80));
       return host ? { kind: "website", host } : { kind: "none" };

@@ -3,8 +3,6 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useServerFn } from "@tanstack/react-start";
 import {
   BookUser,
-  Check,
-  ExternalLink,
   Flashlight,
   Plus,
   Trash2,
@@ -14,19 +12,22 @@ import {
   SAMPLE_CONTACTS,
   appById,
   emailAddress,
+  evaluateMath,
   formatPhone,
   interpret,
   isExactOpen,
-  launchFor,
+  mapEmbed,
+  nativeHref,
   phoneNumber,
   resolveContact,
   shouldAutoLaunch,
   type Contact,
   type Draft,
   type Intent,
-  type Launch,
+  type Platform,
 } from "@/lib/commands";
 import { interpretWithGrok } from "@/lib/ask-tell";
+import { findClip, lookupAnswer, readForecast, type Answer, type Forecast } from "@/lib/phone.server";
 
 type SpeechResult = { isFinal: boolean; 0?: { transcript: string } };
 type SpeechEvent = { resultIndex: number; results: ArrayLike<SpeechResult> };
@@ -68,14 +69,29 @@ function materialize(phrase: string, draft: Draft): Intent {
   return intent;
 }
 
-function openLaunch(launch: Launch): boolean {
-  if (launch.mode === "system") {
-    window.location.assign(launch.href);
-    return true;
+function detectPlatform(): Platform {
+  if (typeof navigator === "undefined") return "other";
+  const ua = navigator.userAgent;
+  if (/iPhone|iPad|iPod/i.test(ua)) return "ios";
+  if (/Android/i.test(ua)) return "android";
+  return "other";
+}
+
+function handToPhone(href: string): boolean {
+  if (
+    !/^(?:tel:|sms:|mailto:|whatsapp:|instagram:|twitter:|spotify:|nflx:|reddit:|slack:|tg:|linkedin:|tiktok:|googledrive:|googledocs:|googlesheets:|youtube:|vnd\.youtube:|com\.amazon\.mobile\.shopping:)/i.test(
+      href,
+    )
+  ) {
+    return false;
   }
-  const opened = window.open(launch.href, "_blank");
-  if (!opened) return false;
-  opened.opener = null;
+  const anchor = document.createElement("a");
+  anchor.href = href;
+  anchor.rel = "noreferrer";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
   return true;
 }
 
@@ -100,6 +116,9 @@ function loadJson<T>(key: string, fallback: T): T {
 
 export function TellApp() {
   const ask = useServerFn(interpretWithGrok);
+  const lookup = useServerFn(lookupAnswer);
+  const clips = useServerFn(findClip);
+  const forecastFor = useServerFn(readForecast);
   const [contacts, setContacts] = useState<Contact[]>(SAMPLE_CONTACTS);
   const [notes, setNotes] = useState<Note[]>([]);
   const [ready, setReady] = useState(false);
@@ -118,6 +137,10 @@ export function TellApp() {
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [torchOn, setTorchOn] = useState(false);
   const [now, setNow] = useState<Date | null>(null);
+  const [answer, setAnswer] = useState<Answer | null>(null);
+  const [clipId, setClipId] = useState<string | null>(null);
+  const [forecast, setForecast] = useState<Forecast | null>(null);
+  const [extra, setExtra] = useState<"idle" | "loading" | "done">("idle");
 
   const draftRef = useRef<Draft>(null);
   const contactsRef = useRef(contacts);
@@ -237,18 +260,18 @@ export function TellApp() {
   }
 
   function tryLaunch(next: Intent) {
-    const launch = launchFor(next, contactsRef.current);
-    if (!launch) {
+    const href = nativeHref(next, contactsRef.current, detectPlatform());
+    if (!href) {
       setBlocked(false);
       setOpenedKey(null);
       return;
     }
     const recent = recentLaunch.current;
-    if (recent && recent.key === launch.href && Date.now() - recent.at < 4000) return;
-    const didOpen = openLaunch(launch);
-    recentLaunch.current = { key: launch.href, at: Date.now() };
-    setOpenedKey(didOpen ? launch.href : null);
-    setBlocked(!didOpen);
+    if (recent && recent.key === href && Date.now() - recent.at < 4000) return;
+    const didOpen = handToPhone(href);
+    recentLaunch.current = { key: href, at: Date.now() };
+    setOpenedKey(didOpen ? href : null);
+    setBlocked(false);
   }
 
   function commitIntent(next: Intent, spoken: string) {
@@ -404,13 +427,73 @@ export function TellApp() {
     };
   }, [wantsTorch]);
 
-  const showClock = intent?.kind === "clock";
+  const showClock = intent?.kind === "clock" || intent?.kind === "calendar";
   useEffect(() => {
     if (!showClock) return;
     setNow(new Date());
     const id = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(id);
   }, [showClock]);
+
+  const extraKey =
+    intent?.kind === "search"
+      ? `search:${intent.query}`
+      : intent?.kind === "play" && intent.service === "youtube"
+        ? `play:${intent.query}`
+        : intent?.kind === "weather"
+          ? `weather:${intent.place}`
+          : "";
+
+  useEffect(() => {
+    if (!extraKey || !intent) {
+      setExtra("idle");
+      return;
+    }
+    let cancel = false;
+    setExtra("loading");
+    setAnswer(null);
+    setClipId(null);
+    setForecast(null);
+    const finish = () => {
+      if (!cancel) setExtra("done");
+    };
+    if (intent.kind === "search" && intent.query) {
+      void lookup({ data: { query: intent.query } })
+        .then((result) => {
+          if (!cancel) setAnswer(result);
+        })
+        .finally(finish);
+    } else if (intent.kind === "play" && intent.query) {
+      void clips({ data: { query: intent.query } })
+        .then((result) => {
+          if (!cancel) setClipId(result.id);
+        })
+        .finally(finish);
+    } else if (intent.kind === "weather") {
+      const load = (latitude: number | null, longitude: number | null) => {
+        void forecastFor({ data: { place: intent.place, latitude, longitude } })
+          .then((result) => {
+            if (!cancel) setForecast(result);
+          })
+          .finally(finish);
+      };
+      if (!intent.place && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => load(pos.coords.latitude, pos.coords.longitude),
+          () => finish(),
+        );
+      } else if (intent.place) {
+        load(null, null);
+      } else {
+        finish();
+      }
+    } else {
+      finish();
+    }
+    return () => {
+      cancel = true;
+    };
+  }, [clips, extraKey, forecastFor, intent, lookup]);
 
   function toggleListen() {
     ensureAudio();
@@ -483,6 +566,10 @@ export function TellApp() {
               torchOn={torchOn}
               mediaError={mediaError}
               now={now}
+              answer={answer}
+              clipId={clipId}
+              forecast={forecast}
+              extra={extra}
               onVideo={(node) => {
                 videoRef.current = node;
                 if (node && mediaRef.current) node.srcObject = mediaRef.current;
@@ -500,7 +587,7 @@ export function TellApp() {
             {micError ? <p className="text-sm text-muted">{micError}</p> : null}
             {listening ? <p className="text-sm text-signal">Listening</p> : null}
             <p className="max-w-xs font-serif text-2xl leading-snug text-muted">
-              Open Gmail and write to Sam about dinner.
+              Call Mom. Play a song. What’s the weather.
             </p>
           </div>
         )}
@@ -570,6 +657,10 @@ function Stage(props: {
   torchOn: boolean;
   mediaError: string | null;
   now: Date | null;
+  answer: Answer | null;
+  clipId: string | null;
+  forecast: Forecast | null;
+  extra: "idle" | "loading" | "done";
   onVideo: (node: HTMLVideoElement | null) => void;
   onCancelTimer: () => void;
   onDeleteNote: (id: string) => void;
@@ -603,12 +694,16 @@ function IntentBody(props: {
   torchOn: boolean;
   mediaError: string | null;
   now: Date | null;
+  answer: Answer | null;
+  clipId: string | null;
+  forecast: Forecast | null;
+  extra: "idle" | "loading" | "done";
   onVideo: (node: HTMLVideoElement | null) => void;
   onCancelTimer: () => void;
   onDeleteNote: (id: string) => void;
 }) {
   const { intent, contacts } = props;
-  const launch = launchFor(intent, contacts);
+  const handed = Boolean(props.openedKey);
 
   if (intent.kind === "unsupported") {
     return <p className="text-pretty text-base text-fg">{intent.detail}</p>;
@@ -731,68 +826,178 @@ function IntentBody(props: {
             </div>
           ) : null}
         </dl>
-        {launch ? (
-          <Handoff launch={launch} blocked={props.blocked} opened={props.openedKey === launch.href} />
-        ) : null}
+        {intent.send ? (
+          <p className="mt-4 text-sm text-muted">
+            {handed ? "Handed to Mail on this phone." : "Ready in Mail."}
+          </p>
+        ) : (
+          <p className="mt-4 text-sm text-muted">Say “send it” when the message is ready.</p>
+        )}
       </div>
     );
   }
 
   if (intent.kind === "call" || intent.kind === "sms" || intent.kind === "whatsapp") {
     const contact = resolveContact(intent.to, contacts);
-    const who = contact?.name || intent.to;
+    const who = contact?.name || intent.to || (intent.kind === "call" ? "Phone" : "Messages");
     const phone = phoneNumber(intent.to, contacts);
     const title =
-      intent.kind === "call" ? "Calling" : intent.kind === "whatsapp" ? "WhatsApp" : "Message";
+      intent.kind === "call" ? "Phone" : intent.kind === "whatsapp" ? "WhatsApp" : "Messages";
     const body = "body" in intent ? intent.body : "";
     return (
       <div>
         <p className="text-xs tracking-widest text-muted uppercase">{title}</p>
         <p className="mt-2 font-serif text-4xl leading-none">{who}</p>
         {phone ? <p className="mt-2 text-sm text-muted tabular-nums">{formatPhone(phone)}</p> : (
-          <p className="mt-2 text-sm text-muted">Add their number in People.</p>
+          <p className="mt-2 text-sm text-muted">
+            {intent.to ? "Add their number in People." : "Say who."}
+          </p>
         )}
         {body ? <p className="mt-3 font-serif text-xl leading-snug">{body}</p> : null}
-        {launch ? (
-          <Handoff launch={launch} blocked={props.blocked} opened={props.openedKey === launch.href} />
-        ) : null}
+        {intent.kind === "call" ? <Dialer preset={phone} /> : null}
+        {handed ? <p className="mt-3 text-sm text-muted">Your phone is doing this.</p> : null}
       </div>
     );
   }
 
-  const title =
-    intent.kind === "open"
-      ? (appById(intent.app)?.label ?? "App")
-      : intent.kind === "play"
-        ? intent.service === "spotify"
-          ? "Spotify"
-          : "YouTube"
-        : intent.kind === "navigate"
-          ? "Maps"
-          : intent.kind === "search"
-            ? "Search"
-            : intent.kind === "website"
-              ? intent.host
-              : "Tell";
-  const detail =
-    intent.kind === "play"
-      ? intent.query
-      : intent.kind === "navigate" || intent.kind === "search"
-        ? intent.query
-        : intent.kind === "open"
-          ? "Opening now"
-          : "";
+  if (intent.kind === "navigate") {
+    const query = intent.query.trim();
+    return (
+      <div>
+        <p className="text-xs tracking-widest text-muted uppercase">Maps</p>
+        <p className="mt-2 font-serif text-3xl leading-none">{query || "Nearby"}</p>
+        <iframe
+          title={query ? `Map of ${query}` : "Map nearby"}
+          src={mapEmbed(query)}
+          className="mt-4 aspect-[4/3] w-full rounded-2xl border-0"
+          loading="lazy"
+          referrerPolicy="no-referrer-when-downgrade"
+        />
+      </div>
+    );
+  }
 
-  return (
-    <div>
-      <p className="text-xs tracking-widest text-muted uppercase">Now</p>
-      <p className="mt-2 font-serif text-4xl leading-none">{title}</p>
-      {detail ? <p className="mt-3 text-base text-muted">{detail}</p> : null}
-      {launch ? (
-        <Handoff launch={launch} blocked={props.blocked} opened={props.openedKey === launch.href} />
-      ) : null}
-    </div>
-  );
+  if (intent.kind === "play") {
+    const name = intent.service === "spotify" ? "Spotify" : "YouTube";
+    return (
+      <div>
+        <p className="text-xs tracking-widest text-muted uppercase">{name}</p>
+        <p className="mt-2 font-serif text-3xl leading-none">{intent.query || name}</p>
+        {intent.service === "youtube" && props.clipId && /^[\w-]{11}$/.test(props.clipId) ? (
+          <iframe
+            title={intent.query || "YouTube"}
+            src={`https://www.youtube.com/embed/${props.clipId}?autoplay=1&playsinline=1`}
+            className="mt-4 aspect-video w-full rounded-2xl border-0"
+            allow="autoplay; encrypted-media; picture-in-picture"
+            allowFullScreen
+          />
+        ) : (
+          <p className="mt-3 text-sm text-muted">
+            {props.extra === "loading"
+              ? "Starting it"
+              : intent.service === "spotify"
+                ? handed
+                  ? "Playing in Spotify on this phone."
+                  : "Spotify plays from the Spotify app on your phone."
+                : intent.query
+                  ? "That one didn’t start in the player."
+                  : "Say what to play."}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  if (intent.kind === "search") {
+    return (
+      <div>
+        <p className="text-xs tracking-widest text-muted uppercase">Search</p>
+        <p className="mt-2 font-serif text-3xl leading-none">{props.answer?.title || intent.query || "Search"}</p>
+        <p className="mt-3 text-pretty text-base text-fg">
+          {props.extra === "loading"
+            ? "Looking that up"
+            : props.answer?.extract || (intent.query ? "Nothing short came back." : "Say what to look up.")}
+        </p>
+      </div>
+    );
+  }
+
+  if (intent.kind === "weather") {
+    return (
+      <div>
+        <p className="text-xs tracking-widest text-muted uppercase">Weather</p>
+        {props.forecast ? (
+          <>
+            <p className="mt-2 font-serif text-6xl leading-none tabular-nums">{props.forecast.temp}°</p>
+            <p className="mt-2 text-base text-fg">
+              {props.forecast.summary} · {props.forecast.place}
+            </p>
+            <ul className="mt-4 grid grid-cols-4 gap-2">
+              {props.forecast.days.map((day) => (
+                <li key={day.label} className="text-center">
+                  <p className="text-xs text-muted">{day.label}</p>
+                  <p className="mt-1 text-sm tabular-nums">{day.high}°</p>
+                  <p className="text-xs text-muted tabular-nums">{day.low}°</p>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <p className="mt-3 text-sm text-muted">
+            {props.extra === "loading" ? "Checking the sky" : "Say a city, like weather in Lisbon."}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  if (intent.kind === "calculate") {
+    return <Calculator expression={intent.expression} result={intent.result} />;
+  }
+
+  if (intent.kind === "calendar") {
+    return <MonthGrid date={props.now ?? new Date()} />;
+  }
+
+  if (intent.kind === "website") {
+    return (
+      <div>
+        <p className="text-xs tracking-widest text-muted uppercase">Site</p>
+        <p className="mt-2 font-serif text-3xl leading-none">{intent.host}</p>
+        <iframe
+          title={intent.host}
+          src={`https://${intent.host}`}
+          className="mt-4 h-72 w-full rounded-2xl border-0 bg-bg"
+          sandbox="allow-scripts allow-forms allow-same-origin"
+          referrerPolicy="no-referrer"
+        />
+      </div>
+    );
+  }
+
+  if (intent.kind === "open") {
+    const label = appById(intent.app)?.label ?? "App";
+    if (intent.app === "gmail") {
+      return (
+        <div>
+          <p className="text-xs tracking-widest text-muted uppercase">Gmail</p>
+          <p className="mt-2 font-serif text-3xl leading-none">New message</p>
+          <p className="mt-3 text-sm text-muted">Say who it’s for, and what it should say.</p>
+        </div>
+      );
+    }
+    return (
+      <div>
+        <p className="text-xs tracking-widest text-muted uppercase">Now</p>
+        <p className="mt-2 font-serif text-4xl leading-none">{label}</p>
+        <p className="mt-3 text-sm text-muted">
+          {handed ? `${label} is opening on this phone.` : `${label} runs in its own app on your phone.`}
+        </p>
+      </div>
+    );
+  }
+
+  return null;
 }
 
 function Field({ label, value, hint }: { label: string; value: string; hint?: string }) {
@@ -805,29 +1010,113 @@ function Field({ label, value, hint }: { label: string; value: string; hint?: st
   );
 }
 
-function Handoff({
-  launch,
-  blocked,
-  opened,
-}: {
-  launch: Launch;
-  blocked: boolean;
-  opened: boolean;
-}) {
+function Calculator({ expression, result }: { expression: string; result: number | null }) {
+  const [typed, setTyped] = useState(expression);
+  useEffect(() => {
+    setTyped(expression);
+  }, [expression]);
+  const solved = result !== null && typed === expression;
+  const shown = solved ? String(result) : typed || "0";
+  const keys = ["7", "8", "9", "/", "4", "5", "6", "*", "1", "2", "3", "-", "0", ".", "=", "+"];
+
+  function press(key: string) {
+    if (key === "=") {
+      const math = evaluateMath(typed);
+      if (math) setTyped(String(math.result));
+      return;
+    }
+    setTyped((current) => (current === "0" || (solved && /[\d.]/.test(key)) ? key : `${current}${key}`));
+  }
+
   return (
-    <div className="mt-5">
-      <a
-        href={launch.href}
-        target={launch.mode === "tab" ? "_blank" : undefined}
-        rel="noreferrer"
-        className="flex h-12 items-center justify-center gap-2 rounded-full bg-fg px-4 text-sm font-medium text-bg transition-transform duration-150 ease-out active:scale-[0.96]"
+    <div>
+      <p className="text-xs tracking-widest text-muted uppercase">Calculator</p>
+      <p className="mt-2 truncate text-right font-serif text-5xl leading-none tabular-nums">{shown}</p>
+      {solved && expression ? <p className="mt-2 text-right text-sm text-muted">{expression}</p> : null}
+      <div className="mt-4 grid grid-cols-4 gap-2">
+        {keys.map((key) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => press(key)}
+            className="h-12 rounded-2xl bg-bg text-lg text-fg transition-transform duration-150 ease-out active:scale-[0.96]"
+          >
+            {key}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Dialer({ preset }: { preset: string }) {
+  const [digits, setDigits] = useState(preset);
+  useEffect(() => {
+    setDigits(preset);
+  }, [preset]);
+  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
+  return (
+    <div className="mt-4">
+      <p className="text-center font-serif text-2xl tabular-nums">{digits || " "}</p>
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        {keys.map((key) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setDigits((current) => `${current}${key}`.slice(0, 16))}
+            className="h-12 rounded-full bg-bg text-lg transition-transform duration-150 ease-out active:scale-[0.96]"
+          >
+            {key}
+          </button>
+        ))}
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          const phone = digits.replace(/[^\d+*#]/g, "");
+          if (phone) handToPhone(`tel:${phone}`);
+        }}
+        className="mt-3 h-12 w-full rounded-full bg-fg text-sm font-medium text-bg transition-transform duration-150 ease-out active:scale-[0.96]"
       >
-        {opened ? <Check className="size-4" strokeWidth={2} /> : <ExternalLink className="size-4" strokeWidth={1.75} />}
-        {opened ? "Opened" : launch.label}
-      </a>
-      {blocked && !opened ? (
-        <p className="mt-2 text-center text-xs text-muted">Tap to finish opening it on this phone.</p>
-      ) : null}
+        Call
+      </button>
+    </div>
+  );
+}
+
+function MonthGrid({ date }: { date: Date }) {
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  const first = new Date(year, month, 1).getDay();
+  const count = new Date(year, month + 1, 0).getDate();
+  const cells: Array<number | null> = [
+    ...Array.from({ length: first }, () => null),
+    ...Array.from({ length: count }, (_, index) => index + 1),
+  ];
+  const today = date.getDate();
+  return (
+    <div>
+      <p className="text-xs tracking-widest text-muted uppercase">Calendar</p>
+      <p className="mt-2 font-serif text-4xl leading-none">
+        {date.toLocaleDateString([], { month: "long", day: "numeric" })}
+      </p>
+      <div className="mt-4 grid grid-cols-7 gap-y-2 text-center text-sm">
+        {["S", "M", "T", "W", "T", "F", "S"].map((label, index) => (
+          <span key={`${label}${index}`} className="text-xs text-muted">
+            {label}
+          </span>
+        ))}
+        {cells.map((day, index) => (
+          <span
+            key={`${day ?? "e"}-${index}`}
+            className={
+              day === today ? "mx-auto grid size-8 place-items-center rounded-full bg-fg text-bg" : "grid h-8 place-items-center"
+            }
+          >
+            {day ?? ""}
+          </span>
+        ))}
+      </div>
     </div>
   );
 }
