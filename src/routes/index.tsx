@@ -1,10 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { TellApp } from "@/components/tell-app";
+import { PhoneDrive } from "@/components/phone-drive";
 
 export const Route = createFileRoute("/")({
   component: Home,
 });
 
 function Home() {
-  return <TellApp />;
+  return <PhoneDrive />;
 }

@@ -60,13 +60,22 @@
   animation: tell-in 240ms ease-out both;
 }
 
+.finger {
+  transition:
+    left 220ms ease-out,
+    top 220ms ease-out,
+    transform 120ms ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tell-live {
     animation: none;
     box-shadow: 0 0 0 3px var(--color-signal);
   }
 
-  .tell-in {
+  .tell-in,
+  .finger {
     animation: none;
+    transition: none;
   }
 }
