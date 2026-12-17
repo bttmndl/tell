@@ -27,7 +27,7 @@ import {
   type Platform,
 } from "@/lib/commands";
 import { interpretWithGrok } from "@/lib/ask-tell";
-import { findClip, lookupAnswer, readForecast, type Answer, type Forecast } from "@/lib/phone.server";
+import { findClip, lookupAnswer, readForecast, type Answer, type Forecast } from "@/lib/phone-lookup";
 
 type SpeechResult = { isFinal: boolean; 0?: { transcript: string } };
 type SpeechEvent = { resultIndex: number; results: ArrayLike<SpeechResult> };
